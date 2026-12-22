@@ -1,0 +1,177 @@
+A synchronous pseudorandom number generator independently produces identical numbers for different users, without any need for communication between them.
+
+Original Idea by Valery SHmelev
+
+Prompt:
+
+Concept:
+Develop a Synchronous Pseudo-Random Number Generator (PRNG) based on a public digital stream (in this case, an internet radio audio stream).
+"Synchronous" means that two or more independent clients connecting to the same stream will generate identical sequences of pseudo-random numbers.
+Application: The numbers will serve as master keys for post-quantum cryptography. Due to potential network latency, clients generate a continuous sequence of numbers; the receiving party then iterates through them (a temporal brute-force approach) during the decoding process.
+Alternative sources: Webcams, digital TV, etc.
+1. Data extraction from the stream:
+Source: An HTTP audio stream (e.g., Icecast).
+Crucial requirement: The request must be "clean." Icecast metadata must not be requested (the `Icy-MetaData: 1` header must not be sent) to prevent the insertion of text data into the stream, which would disrupt byte-level synchronization.
+Extraction algorithm: We do not decode the audio, nor do we use speech-to-text processing. Instead, we read the raw bytes of the HTTP response. To derive a "digit" (0–9) from each raw byte, we apply the operation: `digit = byte_value % 10`.
+2. Client synchronization mechanism:
+Network latency is compensated for by using a specific synchronization sequence (a "marker") of a defined length.
+The user specifies a marker consisting of 6–7 digits (e.g., "1234567"). Since such a combination occurs rarely in the stream (about 1–2 times per hour), the probability that two clients-operating with a slight buffer offset-will "latch onto" the exact same physical sequence of bytes within the stream approaches 100%.
+3. Generation Algorithm (step-by-step):
+Step A. Marker Search:
+The client continuously reads the stream, calculating digits (byte % 10) and using a sliding window to search for a user-specified sequence (e.g., "1234567").
+Step B. Parity Bit Accumulation (Blum-Blum-Shub-style algorithm):
+Once the marker is found, the algorithm enters collection mode. The next byte from the stream (let’s call it X) is retrieved.
+The rightmost bit (parity bit) is extracted from byte X: parity_bit = X & 1.
+This bit is inserted into an accumulator variable A (initially A = 0).
+Crucial bitwise operation: First, A is shifted left by 1 bit; then, the new parity_bit is written into the vacated rightmost bit position.
+Formula: A = (A << 1) | parity_bit.
+This operation is repeated for subsequent bytes in the stream until exactly 8 bits have been accumulated in A (i.e., A becomes a complete byte).
+Step C. Selection (Duplicate Filtering):
+Once all 8 bits in A have been collected, the resulting value is compared against the last successfully accepted value of A.
+If the values ​​match: the current A is discarded, the bit counter is reset to zero, and the process continues by reading the next bytes from the stream to build a new A from scratch.
+If the values ​​differ: the current A is accepted and stored in an array called `accepted_As`, and the process proceeds to build the next A.
+Step D. Forming the final number:
+To generate a single 16-digit decimal number, an array named `accepted_As` with a length of 7 elements must be populated (since 7 bytes = 56 bits, and 2^53 > 10^16, which is sufficient to cover 16 decimal digits).
+The seven collected bytes are combined into a single 56-bit integer: `val = (A1 << 48) | (A2 << 40) ... | A7`.
+The last 16 decimal digits are extracted from this number: `result = val % (10**16)`.
+The result is output as a string, padded with leading zeros to a length of 16 characters (e.g., `0045928173640019`).
+The `accepted_As` array is then cleared, and the cycle begins anew (searching for the next marker or continuing the collection process, depending on the architecture).
+4. Technical requirements for the code (Python):
+Use the `requests` library with the `stream=True` parameter.
+Read the stream in chunks, but process it strictly byte-by-byte.
+Implement automatic reconnection in the event of a network failure (using exception handling).
+The code must be well-commented, particularly regarding bitwise shifts and the logic for filtering out duplicates.
+
+
+Python Code Example
+
+import requests
+from collections import deque
+import time
+
+def run_sync_prng(target_seq: str, url: str):
+print(f"[*] Waiting for synchronization based on sequence: '{target_seq}'")
+print(f"[*] Connecting to stream: {url}")
+
+# A 16-digit decimal number requires 54 bits (since 2^53 > 10^16). 
+# We collect unique 8-bit values ​​(A). 
+# 7 such values ​​will provide 56 bits, which is more than enough.
+TARGET_A_COUNT = 7
+
+while True:
+try:
+# Disable Icy-MetaData to ensure the stream is a strictly continuous flow of bytes
+headers = {'User-Agent': 'SyncPRNG/1.0'}
+
+with requests.get(url, stream=True, headers=headers, timeout=30) as response:
+response.raise_for_status()
+
+window = deque(maxlen=len(target_seq))
+state = 'SEARCHING'
+
+# Variables for constructing the number A
+current_A = 0
+bit_count = 0
+prev_A = -1  # The previously ACCEPTED value of A
+accepted_As = []
+
+print("[+] Stream connected. Reading raw bytes...\n")
+
+for chunk in response.iter_content(chunk_size=128):
+for byte in chunk:
+digit = str(byte % 10)
+
+# --- STEP 1: SEARCHING FOR THE SYNC MARKER ---
+if state == 'SEARCHING':
+window.append(digit)
+if len(window) == len(target_seq) and "".join(window) == target_seq:
+print(f"\n[SYNCHRONIZATION] Found sequence '{target_seq}'!")
+print("[*] Starting to collect parity bits from subsequent bytes (X)...\n")
+state = 'COLLECTING'
+# The loop continues, and the next byte in the stream will
+# automatically fall into the COLLECTING block. This is the "next digit X."
+                        
+# --- STEP 2: ACCUMULATING BITS INTO VARIABLE A ---
+elif state == 'COLLECTING':
+# 1. Extract the rightmost bit (parity bit) from byte X
+parity_bit = byte & 1
+
+# 2. Shift A to the left by 1 bit, making room on the right,
+#    and insert the new parity bit (standard byte assembly)
+current_A = (current_A << 1) | parity_bit
+bit_count += 1
+
+# 3. Check if all 8 bits have been collected into variable A
+if bit_count == 8:
+print(f"  [ASSEMBLY COMPLETE] Formed A = {current_A:03d} (binary: {current_A:08b})")
+
+# 4. Compare with the previously received value
+if current_A == prev_A:
+print(f"  [DISCARDED] A={current_A:03d} matches the previously received value ({prev_A:03d})")
+# We do NOT update prev_A, so that the next new value
+# is compared against the last VALID value.
+else:
+print(f"  [ACCEPTED]  A={current_A:03d} added to buffer.")
+prev_A = current_A
+accepted_As.append(current_A)
+
+# Reset the counter and current A to begin assembling the next byte
+current_A = 0
+bit_count = 0
+
+# --- STEP 3: FORMING THE FINAL 16-DIGIT NUMBER ---
+if len(accepted_As) >= TARGET_A_COUNT:
+# Combine 7 bytes into a single 56-bit number
+val = 0
+for a in accepted_As[-TARGET_A_COUNT:]:
+val = (val << 8) | a
+
+# Extract the last 16 decimal digits
+result = val % (10**16)
+result_str = f"{result:016d}"
+
+print(f"\n{'='*50}")
+print(f">>> 16-DIGIT NUMBER GENERATED: {result_str} <<<")
+print(f"{'='*50}\n")
+
+# Reset the accumulator to generate the next independent number
+accepted_As = []
+prev_A = -1
+                                    
+except requests.exceptions.RequestException as e:
+print(f"\n[NETWORK ERROR] {e}. Reconnecting in 5 seconds...")
+time.sleep(5)
+except KeyboardInterrupt:
+print("\n[!] Program stopped by the user.")
+break
+
+if __name__ == "__main__":
+TARGET_URL = "https://icecast-vgtrk.cdnvideo.ru/vestifm_aac_64kbps"
+
+# For testing, you can use 5 digits. For a real-world scenario (running "1–2 times a day"), use 7.
+SYNC_SEQUENCE = "1234567"
+
+print("=== Synchronous PRNG (Modified Blum-Blum-Shub Algorithm) ===")
+run_sync_prng(SYNC_SEQUENCE, TARGET_URL)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
